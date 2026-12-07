@@ -5,11 +5,13 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use clap::{crate_authors, crate_description, value_parser, Arg, ArgAction, Command};
 use owo_colors::OwoColorize as _;
 
 use crate::display::style::{print_error, BackgroundColor};
+use crate::display::theme::Theme;
 use crate::exit_codes::EXIT_BAD_ARGUMENTS;
 use crate::parse::guess_language::{language_override_from_name, LanguageOverride};
 use crate::version::VERSION;
@@ -45,6 +47,9 @@ pub(crate) struct DisplayOptions {
     pub(crate) num_context_lines: u32,
     pub(crate) syntax_highlight: bool,
     pub(crate) sort_paths: bool,
+    /// A Helix theme for syntax highlighting. When set, changes are
+    /// shown with red/green backgrounds rather than red/green text.
+    pub(crate) theme: Option<Arc<Theme>>,
 }
 
 pub(crate) const DEFAULT_TERMINAL_WIDTH: usize = 80;
@@ -61,6 +66,7 @@ impl Default for DisplayOptions {
             num_context_lines: 3,
             syntax_highlight: true,
             sort_paths: false,
+            theme: None,
         }
     }
 }
@@ -253,6 +259,13 @@ json: Output the results as a machine-readable JSON array with an element per fi
                 .default_value("on")
                 .action(ArgAction::Set)
                 .help("Enable or disable syntax highlighting.")
+        )
+        .arg(
+            Arg::new("theme").long("theme")
+                .value_name("THEME")
+                .env("DFT_THEME")
+                .action(ArgAction::Set)
+                .help("Use a Helix editor theme for syntax highlighting, and show changes with red/green backgrounds. THEME is a Helix theme name, a path to a theme .toml file, or 'helix' to use the theme from your Helix config.toml. Requires a terminal with 24-bit colour.")
         )
         .arg(
             Arg::new("exit-code").long("exit-code")
@@ -841,6 +854,17 @@ pub(crate) fn parse_args() -> Mode {
 
     let sort_paths = matches.get_flag("sort-paths");
 
+    let theme = match matches.get_one::<String>("theme").map(|s| s.as_str()) {
+        None | Some("") | Some("none") => None,
+        Some(spec) => match Theme::load(spec, background_color.is_dark()) {
+            Ok(theme) => Some(Arc::new(theme)),
+            Err(e) => {
+                eprintln!("error: {}", e);
+                std::process::exit(EXIT_BAD_ARGUMENTS);
+            }
+        },
+    };
+
     let graph_limit = *matches
         .get_one("graph-limit")
         .expect("Always present as we've given clap a default");
@@ -969,6 +993,7 @@ pub(crate) fn parse_args() -> Mode {
                 num_context_lines,
                 syntax_highlight,
                 sort_paths,
+                theme: theme.clone(),
             };
 
             let display_path = path.to_string_lossy().to_string();
@@ -1022,6 +1047,7 @@ pub(crate) fn parse_args() -> Mode {
         num_context_lines,
         syntax_highlight,
         sort_paths,
+        theme,
     };
 
     Mode::Diff {

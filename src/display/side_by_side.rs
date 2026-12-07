@@ -10,12 +10,12 @@ use crate::display::context::all_matched_lines_filled;
 use crate::display::hunks::{matched_lines_indexes_for_hunk, Hunk};
 use crate::display::style::{
     self, apply_colors, apply_line_number_color, color_positions, novel_style, replace_tabs,
-    split_and_apply, width_respecting_tabs, BackgroundColor,
+    split_and_apply, width_respecting_tabs, BackgroundColor, ThemeContext,
 };
 use crate::hash::{DftHashMap, DftHashSet};
-use crate::lines::{format_line_num, format_line_num_padded, split_on_newlines};
+use crate::lines::{format_line_num, format_line_num_padded, split_on_newlines, MaxLine};
 use crate::options::{DisplayMode, DisplayOptions};
-use crate::parse::syntax::{zip_pad_shorter, MatchedPos};
+use crate::parse::syntax::{zip_pad_shorter, MatchedPos, ScopeMap};
 use crate::summary::FileFormat;
 
 /// The space shown between LHS and RHS columns.
@@ -93,7 +93,10 @@ fn display_single_column(
 
     let mut style = Style::new();
     if display_options.use_color {
-        style = novel_style(Style::new(), side, display_options.background_color);
+        style = match &display_options.theme {
+            Some(theme) => theme.line_number_style(side),
+            None => novel_style(Style::new(), side, display_options.background_color),
+        };
     }
 
     for (i, line) in src_lines.iter().enumerate() {
@@ -272,6 +275,8 @@ fn highlight_positions(
     file_format: &FileFormat,
     lhs_mps: &[MatchedPos],
     rhs_mps: &[MatchedPos],
+    lhs_theme: Option<&ThemeContext>,
+    rhs_theme: Option<&ThemeContext>,
 ) -> (
     DftHashMap<LineNumber, Vec<(SingleLineSpan, Style)>>,
     DftHashMap<LineNumber, Vec<(SingleLineSpan, Style)>>,
@@ -282,6 +287,7 @@ fn highlight_positions(
         syntax_highlight,
         file_format,
         lhs_mps,
+        lhs_theme,
     );
     let mut lhs_styles: DftHashMap<LineNumber, Vec<(SingleLineSpan, Style)>> =
         DftHashMap::default();
@@ -296,6 +302,7 @@ fn highlight_positions(
         syntax_highlight,
         file_format,
         rhs_mps,
+        rhs_theme,
     );
     let mut rhs_styles: DftHashMap<LineNumber, Vec<(SingleLineSpan, Style)>> =
         DftHashMap::default();
@@ -434,6 +441,8 @@ pub(crate) fn print(
     rhs_src: &str,
     lhs_mps: &[MatchedPos],
     rhs_mps: &[MatchedPos],
+    lhs_scopes: &ScopeMap,
+    rhs_scopes: &ScopeMap,
 ) {
     let (lhs_content_max_width, rhs_content_max_width) = visible_content_max_display_width(
         lhs_src,
@@ -442,6 +451,49 @@ pub(crate) fn print(
         display_options.num_context_lines,
         display_options.tab_width,
     );
+
+    let (lhs_lines_with_novel, rhs_lines_with_novel) = lines_with_novel(lhs_mps, rhs_mps);
+
+    // Lines to show with a changed background when using a theme.
+    let mut lhs_novel_lines = lhs_lines_with_novel.clone();
+    let mut rhs_novel_lines = rhs_lines_with_novel.clone();
+    for hunk in hunks {
+        lhs_novel_lines.extend(hunk.novel_lhs.iter().copied());
+        rhs_novel_lines.extend(hunk.novel_rhs.iter().copied());
+    }
+    let (lhs_theme, rhs_theme) = match &display_options.theme {
+        Some(theme) if display_options.use_color => (
+            Some(ThemeContext {
+                theme,
+                scopes: lhs_scopes,
+                novel_lines: &lhs_novel_lines,
+                src: lhs_src,
+            }),
+            Some(ThemeContext {
+                theme,
+                scopes: rhs_scopes,
+                novel_lines: &rhs_novel_lines,
+                src: rhs_src,
+            }),
+        ),
+        _ => (None, None),
+    };
+
+    // Whole lines (rather than columns) are shown when one side is
+    // empty, or when a hunk only has changes on one side. Pad changed
+    // lines to the terminal width, minus the line numbers.
+    let lhs_line_nums_width = format_line_num(lhs_src.max_line()).len();
+    let rhs_line_nums_width = format_line_num(rhs_src.max_line()).len();
+    let line_nums_width = if lhs_src.is_empty() {
+        rhs_line_nums_width
+    } else if rhs_src.is_empty() {
+        lhs_line_nums_width
+    } else {
+        lhs_line_nums_width + rhs_line_nums_width
+    };
+    let pad_to = display_options
+        .terminal_width
+        .saturating_sub(line_nums_width);
 
     let (lhs_colored_lines, rhs_colored_lines) = if display_options.use_color {
         (
@@ -452,6 +504,9 @@ pub(crate) fn print(
                 file_format,
                 display_options.background_color,
                 lhs_mps,
+                lhs_theme.as_ref(),
+                pad_to,
+                display_options.tab_width,
             ),
             apply_colors(
                 rhs_src,
@@ -460,6 +515,9 @@ pub(crate) fn print(
                 file_format,
                 display_options.background_color,
                 rhs_mps,
+                rhs_theme.as_ref(),
+                pad_to,
+                display_options.tab_width,
             ),
         )
     } else {
@@ -531,12 +589,12 @@ pub(crate) fn print(
             file_format,
             lhs_mps,
             rhs_mps,
+            lhs_theme.as_ref(),
+            rhs_theme.as_ref(),
         )
     } else {
         (DftHashMap::default(), DftHashMap::default())
     };
-
-    let (lhs_lines_with_novel, rhs_lines_with_novel) = lines_with_novel(lhs_mps, rhs_mps);
 
     let mut prev_lhs_line_num = None;
     let mut prev_rhs_line_num = None;
@@ -705,6 +763,10 @@ pub(crate) fn print(
                         display_options.tab_width,
                         lhs_highlights.get(lhs_line_num).unwrap_or(&vec![]),
                         Side::Left,
+                        lhs_theme
+                            .as_ref()
+                            .filter(|_| lhs_line_novel)
+                            .map(|ctx| ctx.theme.line_style(Side::Left)),
                     ),
                     None => vec![" ".repeat(source_dims.lhs_content_display_width)],
                 };
@@ -715,6 +777,10 @@ pub(crate) fn print(
                         display_options.tab_width,
                         rhs_highlights.get(rhs_line_num).unwrap_or(&vec![]),
                         Side::Right,
+                        rhs_theme
+                            .as_ref()
+                            .filter(|_| rhs_line_novel)
+                            .map(|ctx| ctx.theme.line_style(Side::Right)),
                     ),
                     None => vec!["".into()],
                 };
@@ -914,6 +980,8 @@ mod tests {
             "bar",
             &lhs_mps,
             &rhs_mps,
+            &ScopeMap::default(),
+            &ScopeMap::default(),
         );
     }
 }

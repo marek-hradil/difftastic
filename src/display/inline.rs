@@ -5,10 +5,11 @@ use crate::display::context::{
     calculate_after_context, calculate_before_context, opposite_positions,
 };
 use crate::display::hunks::{extract_lines, Hunk};
-use crate::display::style::{self, apply_colors, apply_line_number_color};
+use crate::display::style::{self, apply_colors, apply_line_number_color, ThemeContext};
+use crate::hash::DftHashSet;
 use crate::lines::{format_line_num, format_line_num_padded, split_on_newlines, MaxLine};
 use crate::options::DisplayOptions;
-use crate::parse::syntax::MatchedPos;
+use crate::parse::syntax::{MatchedPos, ScopeMap};
 use crate::summary::FileFormat;
 
 pub(crate) fn print(
@@ -17,11 +18,48 @@ pub(crate) fn print(
     display_options: &DisplayOptions,
     lhs_mps: &[MatchedPos],
     rhs_mps: &[MatchedPos],
+    lhs_scopes: &ScopeMap,
+    rhs_scopes: &ScopeMap,
     hunks: &[Hunk],
     display_path: &str,
     extra_info: &Option<String>,
     file_format: &FileFormat,
 ) {
+    let lhs_novel_lines: DftHashSet<_> = hunks
+        .iter()
+        .flat_map(|hunk| hunk.novel_lhs.iter().copied())
+        .collect();
+    let rhs_novel_lines: DftHashSet<_> = hunks
+        .iter()
+        .flat_map(|hunk| hunk.novel_rhs.iter().copied())
+        .collect();
+    let (lhs_theme, rhs_theme) = match &display_options.theme {
+        Some(theme) => (
+            Some(ThemeContext {
+                theme,
+                scopes: lhs_scopes,
+                novel_lines: &lhs_novel_lines,
+                src: lhs_src,
+            }),
+            Some(ThemeContext {
+                theme,
+                scopes: rhs_scopes,
+                novel_lines: &rhs_novel_lines,
+                src: rhs_src,
+            }),
+        ),
+        None => (None, None),
+    };
+
+    // Lines are printed after a line number and three spaces.
+    let line_nums_width = std::cmp::max(
+        format_line_num(lhs_src.max_line()).len(),
+        format_line_num(rhs_src.max_line()).len(),
+    );
+    let pad_to = display_options
+        .terminal_width
+        .saturating_sub(line_nums_width + 3);
+
     let (lhs_colored_lines, rhs_colored_lines) = if display_options.use_color {
         (
             apply_colors(
@@ -31,6 +69,9 @@ pub(crate) fn print(
                 file_format,
                 display_options.background_color,
                 lhs_mps,
+                lhs_theme.as_ref(),
+                pad_to,
+                display_options.tab_width,
             ),
             apply_colors(
                 rhs_src,
@@ -39,6 +80,9 @@ pub(crate) fn print(
                 file_format,
                 display_options.background_color,
                 rhs_mps,
+                rhs_theme.as_ref(),
+                pad_to,
+                display_options.tab_width,
             ),
         )
     } else {

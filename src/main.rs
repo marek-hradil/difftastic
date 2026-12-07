@@ -118,7 +118,7 @@ use typed_arena::Arena;
 use crate::diff::sliders::fix_all_sliders;
 use crate::lines::MaxLine;
 use crate::options::{DiffOptions, DisplayMode, DisplayOptions, FileArgument, Mode};
-use crate::parse::syntax::init_all_info;
+use crate::parse::syntax::{init_all_info, ScopeMap};
 use crate::parse::tree_sitter_parser as tsp;
 use crate::shortest_path::mark_syntax;
 use crate::summary::{DiffResult, FileContent, FileFormat};
@@ -438,6 +438,8 @@ fn diff_file(
                 rhs_src: FileContent::Binary,
                 lhs_positions: vec![],
                 rhs_positions: vec![],
+                lhs_scopes: ScopeMap::default(),
+                rhs_scopes: ScopeMap::default(),
                 hunks: vec![],
                 has_byte_changes,
                 has_syntactic_changes: false,
@@ -596,6 +598,8 @@ fn check_only_text(
         rhs_src: FileContent::Text(rhs_src.into()),
         lhs_positions: vec![],
         rhs_positions: vec![],
+        lhs_scopes: ScopeMap::default(),
+        rhs_scopes: ScopeMap::default(),
         hunks: vec![],
         has_byte_changes,
         has_syntactic_changes: lhs_src != rhs_src,
@@ -637,11 +641,17 @@ fn diff_file_content(
             rhs_src: FileContent::Text("".into()),
             lhs_positions: vec![],
             rhs_positions: vec![],
+            lhs_scopes: ScopeMap::default(),
+            rhs_scopes: ScopeMap::default(),
             hunks: vec![],
             has_byte_changes: None,
             has_syntactic_changes: false,
         };
     }
+
+    // Highlight scopes are only needed when displaying with a theme.
+    let mut lhs_scopes = ScopeMap::default();
+    let mut rhs_scopes = ScopeMap::default();
 
     let (file_format, lhs_positions, rhs_positions) = match lang_config {
         None => {
@@ -684,10 +694,17 @@ fn diff_file_content(
                                     rhs_src: FileContent::Text(rhs_src.to_owned()),
                                     lhs_positions: vec![],
                                     rhs_positions: vec![],
+                                    lhs_scopes: ScopeMap::default(),
+                                    rhs_scopes: ScopeMap::default(),
                                     hunks: vec![],
                                     has_byte_changes,
                                     has_syntactic_changes,
                                 };
+                            }
+
+                            if display_options.theme.is_some() {
+                                lhs_scopes = syntax::scope_map(&lhs);
+                                rhs_scopes = syntax::scope_map(&rhs);
                             }
 
                             let mut change_map = ChangeMap::default();
@@ -851,6 +868,8 @@ fn diff_file_content(
         rhs_src: FileContent::Text(rhs_src.to_owned()),
         lhs_positions,
         rhs_positions,
+        lhs_scopes,
+        rhs_scopes,
         hunks,
         has_byte_changes,
         has_syntactic_changes,
@@ -968,6 +987,8 @@ fn print_diff_result(display_options: &DisplayOptions, summary: &DiffResult) {
                         display_options,
                         &summary.lhs_positions,
                         &summary.rhs_positions,
+                        &summary.lhs_scopes,
+                        &summary.rhs_scopes,
                         hunks,
                         &summary.display_path,
                         &summary.extra_info,
@@ -985,6 +1006,8 @@ fn print_diff_result(display_options: &DisplayOptions, summary: &DiffResult) {
                         rhs_src,
                         &summary.lhs_positions,
                         &summary.rhs_positions,
+                        &summary.lhs_scopes,
+                        &summary.rhs_scopes,
                     );
                 }
                 DisplayMode::Json => unreachable!(),

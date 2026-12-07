@@ -4,7 +4,7 @@ use std::fmt::Display;
 
 use crate::display::hunks::Hunk;
 use crate::parse::guess_language::{self, language_name};
-use crate::parse::syntax::MatchedPos;
+use crate::parse::syntax::{MatchedPos, ScopeMap};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FileContent {
@@ -45,6 +45,11 @@ pub(crate) struct DiffResult {
 
     pub(crate) lhs_positions: Vec<MatchedPos>,
     pub(crate) rhs_positions: Vec<MatchedPos>,
+
+    /// Syntax highlighting scopes, only populated when displaying
+    /// with a theme.
+    pub(crate) lhs_scopes: ScopeMap,
+    pub(crate) rhs_scopes: ScopeMap,
 
     /// If the two files do not have exactly the same bytes, the
     /// number of bytes in each file.

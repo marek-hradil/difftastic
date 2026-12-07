@@ -12,7 +12,7 @@ use crate::constants::Side;
 use crate::hash::{DftHashMap, DftHashSet};
 use crate::options::DiffOptions;
 use crate::parse::guess_language as guess;
-use crate::parse::syntax::{AtomKind, Syntax};
+use crate::parse::syntax::{intern_scope, AtomKind, Scope, Syntax};
 
 /// A language may contain certain nodes that are in other languages
 /// and should be parsed as such (e.g. HTML `<script>` nodes
@@ -1376,6 +1376,21 @@ fn tree_highlights(
     // We support e.g. arbitrary @constant.foo so we get the benefit
     // of all the relevant highlighting queries.
     let cn = config.highlight_query.capture_names();
+    // Capture names prefixed with _ are private to the query
+    // (e.g. used in predicates), and spell/nospell/none/conceal are
+    // editor directives rather than highlights.
+    let scope_names: Vec<Option<Scope>> = cn
+        .iter()
+        .map(|name| {
+            if name.starts_with('_')
+                || matches!(*name, "spell" | "nospell" | "none" | "conceal")
+            {
+                None
+            } else {
+                Some(intern_scope(name))
+            }
+        })
+        .collect();
     for (idx, name) in cn.iter().enumerate() {
         let name = *name;
         if name == "type"
@@ -1428,9 +1443,16 @@ fn tree_highlights(
     let mut keyword_ids = DftHashSet::default();
     let mut string_ids = DftHashSet::default();
     let mut type_ids = DftHashSet::default();
+    let mut scopes = DftHashMap::default();
 
     while let Some(m) = q_matches.next() {
         for c in m.captures {
+            // Like tree-sitter-highlight and Helix, the first
+            // matching capture for a node wins.
+            if let Some(scope) = scope_names[c.index as usize] {
+                scopes.entry(c.node.id()).or_insert(scope);
+            }
+
             if comment_capture_ids.contains(&c.index) {
                 comment_ids.insert(c.node.id());
             } else if keyword_ish_capture_ids.contains(&c.index) {
@@ -1448,6 +1470,7 @@ fn tree_highlights(
         keyword_ids,
         string_ids,
         type_ids,
+        scopes,
     }
 }
 
@@ -1623,6 +1646,7 @@ pub(crate) fn to_syntax<'a>(
         &mut errors,
         config,
         &highlights,
+        None,
         &subtrees,
         ignore_comments,
     );
@@ -1695,6 +1719,8 @@ pub(crate) struct HighlightedNodeIds {
     comment_ids: DftHashSet<usize>,
     string_ids: DftHashSet<usize>,
     type_ids: DftHashSet<usize>,
+    /// The first highlight capture name for each node ID.
+    scopes: DftHashMap<usize, Scope>,
 }
 
 /// Convert all the tree-sitter nodes at this level to difftastic
@@ -1709,6 +1735,7 @@ fn all_syntaxes_from_cursor<'a>(
     errors: &mut ParseErrors,
     config: &TreeSitterConfig,
     highlights: &HighlightedNodeIds,
+    inherited_scope: Option<Scope>,
     subtrees: &DftHashMap<
         usize,
         (
@@ -1730,6 +1757,7 @@ fn all_syntaxes_from_cursor<'a>(
             errors,
             config,
             highlights,
+            inherited_scope,
             subtrees,
             ignore_comments,
         ));
@@ -1752,6 +1780,7 @@ fn syntax_from_cursor<'a>(
     errors: &mut ParseErrors,
     config: &TreeSitterConfig,
     highlights: &HighlightedNodeIds,
+    inherited_scope: Option<Scope>,
     subtrees: &DftHashMap<
         usize,
         (
@@ -1775,6 +1804,7 @@ fn syntax_from_cursor<'a>(
             errors,
             subconfig,
             subhighlights,
+            None,
             &DftHashMap::default(),
             ignore_comments,
         );
@@ -1790,12 +1820,28 @@ fn syntax_from_cursor<'a>(
         //
         // Also, if this node is highlighted as a comment, treat it as
         // an atom unconditionally.
-        atom_from_cursor(arena, src, nl_pos, cursor, highlights, ignore_comments)
+        atom_from_cursor(
+            arena,
+            src,
+            nl_pos,
+            cursor,
+            highlights,
+            inherited_scope,
+            ignore_comments,
+        )
     } else if highlights.keyword_ids.contains(&node.id()) && node.child_count() == 1 {
         // If this list has a single child, and the list itself (not
         // the child) is marked as a keyword, treat it as an atom with
         // keyword highlighting.
-        atom_from_cursor(arena, src, nl_pos, cursor, highlights, ignore_comments)
+        atom_from_cursor(
+            arena,
+            src,
+            nl_pos,
+            cursor,
+            highlights,
+            inherited_scope,
+            ignore_comments,
+        )
     } else if node.child_count() > 0 {
         Some(list_from_cursor(
             arena,
@@ -1805,11 +1851,20 @@ fn syntax_from_cursor<'a>(
             errors,
             config,
             highlights,
+            inherited_scope,
             subtrees,
             ignore_comments,
         ))
     } else {
-        atom_from_cursor(arena, src, nl_pos, cursor, highlights, ignore_comments)
+        atom_from_cursor(
+            arena,
+            src,
+            nl_pos,
+            cursor,
+            highlights,
+            inherited_scope,
+            ignore_comments,
+        )
     }
 }
 
@@ -1845,6 +1900,7 @@ fn list_from_cursor<'a>(
     errors: &mut ParseErrors,
     config: &TreeSitterConfig,
     highlights: &HighlightedNodeIds,
+    inherited_scope: Option<Scope>,
     subtrees: &DftHashMap<
         usize,
         (
@@ -1856,6 +1912,13 @@ fn list_from_cursor<'a>(
     ignore_comments: bool,
 ) -> &'a Syntax<'a> {
     let list_root_node = cursor.node();
+    // Highlight captures apply to all descendants, unless a
+    // descendant has its own capture.
+    let scope_here = highlights
+        .scopes
+        .get(&list_root_node.id())
+        .copied()
+        .or(inherited_scope);
 
     // We may not have an enclosing delimiter for this list. Use "" as
     // the delimiter text and the start/end of this node as the
@@ -1908,6 +1971,7 @@ fn list_from_cursor<'a>(
                 errors,
                 config,
                 highlights,
+                scope_here,
                 subtrees,
                 ignore_comments,
             ));
@@ -1923,6 +1987,7 @@ fn list_from_cursor<'a>(
                 errors,
                 config,
                 highlights,
+                scope_here,
                 subtrees,
                 ignore_comments,
             ));
@@ -1938,6 +2003,7 @@ fn list_from_cursor<'a>(
                 errors,
                 config,
                 highlights,
+                scope_here,
                 subtrees,
                 ignore_comments,
             ));
@@ -1952,12 +2018,20 @@ fn list_from_cursor<'a>(
 
     if can_ignore_last_child(config, &list_root_node, &between_delim) {
         if let Some(Syntax::Atom {
-            position, content, ..
+            position,
+            content,
+            scope,
+            ..
         }) = between_delim.pop()
         {
             let position = position.clone();
-            let new_last_child =
-                Syntax::new_atom(arena, position, content.clone(), AtomKind::CanIgnore);
+            let new_last_child = Syntax::new_scoped_atom(
+                arena,
+                position,
+                content.clone(),
+                AtomKind::CanIgnore,
+                *scope,
+            );
             between_delim.push(new_last_child);
         }
     }
@@ -2003,6 +2077,7 @@ fn atom_from_cursor<'a>(
     nl_pos: &LinePositions,
     cursor: &mut ts::TreeCursor,
     highlights: &HighlightedNodeIds,
+    inherited_scope: Option<Scope>,
     ignore_comments: bool,
 ) -> Option<&'a Syntax<'a>> {
     let node = cursor.node();
@@ -2066,11 +2141,25 @@ fn atom_from_cursor<'a>(
         AtomKind::Normal
     };
 
-    Some(Syntax::new_atom(
+    let mut scope = highlights
+        .scopes
+        .get(&node.id())
+        .copied()
+        .or(inherited_scope);
+    match highlight {
+        AtomKind::TreeSitterError => scope = None,
+        AtomKind::Comment if !scope.is_some_and(|s| s.starts_with("comment")) => {
+            scope = Some("comment");
+        }
+        _ => {}
+    }
+
+    Some(Syntax::new_scoped_atom(
         arena,
         position,
         content.to_owned(),
         highlight,
+        scope,
     ))
 }
 

@@ -7,10 +7,11 @@ use owo_colors::{OwoColorize, Style};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::constants::Side;
-use crate::hash::DftHashMap;
+use crate::display::theme::{Emphasis, Theme};
+use crate::hash::{DftHashMap, DftHashSet};
 use crate::lines::{byte_len, split_on_newlines};
 use crate::options::DisplayOptions;
-use crate::parse::syntax::{AtomKind, MatchKind, MatchedPos, StringKind, TokenKind};
+use crate::parse::syntax::{AtomKind, MatchKind, MatchedPos, ScopeMap, StringKind, TokenKind};
 use crate::summary::FileFormat;
 
 #[derive(Clone, Copy, Debug)]
@@ -137,7 +138,20 @@ pub(crate) fn split_and_apply(
     tab_width: usize,
     styles: &[(SingleLineSpan, Style)],
     side: Side,
+    line_style: Option<Style>,
 ) -> Vec<String> {
+    // Style text that isn't covered by `styles`, such as whitespace
+    // and padding on changed lines.
+    let paint = |s: &str| -> String {
+        match line_style {
+            Some(style) if !s.is_empty() => s.style(style).to_string(),
+            _ => s.to_owned(),
+        }
+    };
+    // When the line has a background, pad it on both sides so the
+    // background fills the column.
+    let pad_line = matches!(side, Side::Left) || line_style.is_some();
+
     assert!(
         max_len > 0,
         "Splitting lines into pieces of length 0 will never terminate"
@@ -156,10 +170,10 @@ pub(crate) fn split_and_apply(
                 let part = replace_tabs(part, tab_width);
 
                 let mut parts = String::with_capacity(part.len() + pad);
-                parts.push_str(&part);
+                parts.push_str(&paint(&part));
 
-                if matches!(side, Side::Left) {
-                    parts.push_str(&" ".repeat(pad));
+                if pad_line {
+                    parts.push_str(&paint(&" ".repeat(pad)));
                 }
                 parts
             })
@@ -185,12 +199,12 @@ pub(crate) fn split_and_apply(
             if start_col > part_start && prev_style_end < start_col {
                 // Then append that text without styling.
                 let unstyled_start = max(prev_style_end, part_start);
-                res.push_str(&substring_by_byte_replace_tabs(
+                res.push_str(&paint(&substring_by_byte_replace_tabs(
                     line_part,
                     unstyled_start - part_start,
                     start_col - part_start,
                     tab_width,
-                ));
+                )));
             }
 
             // Apply style to the substring in this span.
@@ -220,11 +234,11 @@ pub(crate) fn split_and_apply(
                 byte_len(line_part),
                 tab_width,
             );
-            res.push_str(span_s);
+            res.push_str(&paint(span_s));
         }
 
-        if matches!(side, Side::Left) {
-            res.push_str(&" ".repeat(pad));
+        if pad_line {
+            res.push_str(&paint(&" ".repeat(pad)));
         }
 
         styled_parts.push(res);
@@ -236,7 +250,14 @@ pub(crate) fn split_and_apply(
 
 /// Return a copy of `line` with styles applied to all the spans
 /// specified.
-fn apply_line(line: &str, styles: &[(SingleLineSpan, Style)]) -> String {
+fn apply_line(line: &str, styles: &[(SingleLineSpan, Style)], line_style: Option<Style>) -> String {
+    let paint = |s: &str| -> String {
+        match line_style {
+            Some(style) if !s.is_empty() => s.style(style).to_string(),
+            _ => s.to_owned(),
+        }
+    };
+
     let line_bytes = byte_len(line);
     let mut styled_line = String::with_capacity(line.len());
     let mut i = 0;
@@ -252,7 +273,7 @@ fn apply_line(line: &str, styles: &[(SingleLineSpan, Style)]) -> String {
 
         // Unstyled text before the next span.
         if i < start_col {
-            styled_line.push_str(substring_by_byte(line, i, start_col));
+            styled_line.push_str(&paint(substring_by_byte(line, i, start_col)));
         }
 
         // Apply style to the substring in this span.
@@ -264,7 +285,7 @@ fn apply_line(line: &str, styles: &[(SingleLineSpan, Style)]) -> String {
     // Unstyled text after the last span.
     if i < line_bytes {
         let span_s = substring_by_byte(line, i, line_bytes);
-        styled_line.push_str(span_s);
+        styled_line.push_str(&paint(span_s));
     }
     styled_line
 }
@@ -288,7 +309,16 @@ fn group_by_line(
 /// styled strings, including trailing newlines.
 ///
 /// Tolerant against lines in `s` being shorter than the spans.
-fn style_lines(lines: &[&str], styles: &[(SingleLineSpan, Style)]) -> Vec<String> {
+///
+/// Lines where `line_style` returns a style are padded to `pad_to`
+/// columns, so their background fills the line.
+fn style_lines(
+    lines: &[&str],
+    styles: &[(SingleLineSpan, Style)],
+    line_style: impl Fn(LineNumber) -> Option<Style>,
+    pad_to: usize,
+    tab_width: usize,
+) -> Vec<String> {
     let mut ranges_by_line = group_by_line(styles);
 
     let mut styled_lines = Vec::with_capacity(lines.len());
@@ -298,7 +328,15 @@ fn style_lines(lines: &[&str], styles: &[(SingleLineSpan, Style)]) -> Vec<String
             .remove::<LineNumber>(&(i as u32).into())
             .unwrap_or_default();
 
-        styled_line.push_str(&apply_line(line, &ranges));
+        let line_num: LineNumber = (i as u32).into();
+        let line_style = line_style(line_num);
+        styled_line.push_str(&apply_line(line, &ranges, line_style));
+        if let Some(style) = line_style {
+            let width = width_respecting_tabs(line, tab_width);
+            if width < pad_to {
+                styled_line.push_str(&" ".repeat(pad_to - width).style(style).to_string());
+            }
+        }
         styled_line.push('\n');
         styled_lines.push(styled_line);
     }
@@ -361,13 +399,182 @@ fn merge_adjacent(items: &[(SingleLineSpan, Style)]) -> Vec<(SingleLineSpan, Sty
     merged
 }
 
+/// Everything needed to colour a diff with a Helix theme.
+pub(crate) struct ThemeContext<'a> {
+    pub(crate) theme: &'a Theme,
+    /// Highlight scopes of the source on this side.
+    pub(crate) scopes: &'a ScopeMap,
+    /// Lines on this side that should be shown as changed.
+    pub(crate) novel_lines: &'a DftHashSet<LineNumber>,
+    /// The source code on this side.
+    pub(crate) src: &'a str,
+}
+
+/// Colour `mps` using the theme's syntax highlighting, with a
+/// red/green background on changed lines and a stronger background
+/// on the changed parts of otherwise unchanged lines.
+fn themed_color_positions(
+    side: Side,
+    syntax_highlight: bool,
+    ctx: &ThemeContext,
+    mps: &[MatchedPos],
+) -> Vec<(SingleLineSpan, Style)> {
+    // Lines that contain some unchanged content. Novel content on
+    // these lines is emphasised, whereas a line that is entirely new
+    // just gets the line background.
+    let lines_with_unchanged: DftHashSet<LineNumber> = mps
+        .iter()
+        .filter(|mp| {
+            mp.pos.start_col < mp.pos.end_col
+                && matches!(
+                    mp.kind,
+                    MatchKind::UnchangedToken { .. } | MatchKind::UnchangedPartOfNovelItem { .. }
+                )
+        })
+        .map(|mp| mp.pos.line)
+        .collect();
+
+    let mut styles = vec![];
+    for mp in mps {
+        let line = mp.pos.line;
+        let emphasis = match mp.kind {
+            MatchKind::Novel { .. } | MatchKind::NovelWord { .. }
+                if lines_with_unchanged.contains(&line) =>
+            {
+                Emphasis::Token
+            }
+            _ if ctx.novel_lines.contains(&line) => Emphasis::Line,
+            _ => Emphasis::None,
+        };
+
+        let default_scope = match mp.kind {
+            MatchKind::UnchangedToken { highlight, .. }
+            | MatchKind::Novel { highlight }
+            | MatchKind::NovelWord { highlight }
+            | MatchKind::UnchangedPartOfNovelItem { highlight, .. }
+            | MatchKind::Ignored { highlight } => match highlight {
+                TokenKind::Delimiter => Some("punctuation.bracket"),
+                TokenKind::Atom(_) => None,
+            },
+        };
+        let style_for = |scope: Option<&str>| {
+            (
+                ctx.theme.style(scope, syntax_highlight, side, emphasis),
+                emphasis,
+            )
+        };
+
+        // Split this span according to the highlight scopes it
+        // overlaps, so line-based diffs are still syntax highlighted.
+        let start = mp.pos.start_col;
+        let end = mp.pos.end_col;
+        let mut cur = start;
+        let segments = ctx.scopes.get(&line).map(|v| &v[..]).unwrap_or(&[]);
+        for &(seg_start, seg_end, scope) in segments {
+            if seg_end <= cur {
+                continue;
+            }
+            if seg_start >= end {
+                break;
+            }
+            if seg_start > cur {
+                let (style, emphasis) = style_for(default_scope);
+                styles.push((
+                    SingleLineSpan {
+                        line,
+                        start_col: cur,
+                        end_col: seg_start,
+                    },
+                    style,
+                    emphasis,
+                ));
+                cur = seg_start;
+            }
+            let seg_end = min(seg_end, end);
+            let (style, emphasis) = style_for(Some(scope));
+            styles.push((
+                SingleLineSpan {
+                    line,
+                    start_col: cur,
+                    end_col: seg_end,
+                },
+                style,
+                emphasis,
+            ));
+            cur = seg_end;
+        }
+        if cur < end || start == end {
+            let (style, emphasis) = style_for(default_scope);
+            styles.push((
+                SingleLineSpan {
+                    line,
+                    start_col: cur,
+                    end_col: end,
+                },
+                style,
+                emphasis,
+            ));
+        }
+    }
+
+    // Spans may arrive out of order (e.g. comments appended when
+    // ignoring comments), but rendering expects them sorted.
+    styles.sort_by_key(|(span, _, _)| (span.line, span.start_col));
+
+    // Emphasise the whitespace between emphasised spans too, so a run
+    // of changed words gets one continuous background.
+    let lines: Vec<&str> = split_on_newlines(ctx.src).collect();
+    let token_gap_style = ctx.theme.style(None, false, side, Emphasis::Token);
+    let mut filled: Vec<(SingleLineSpan, Style)> = Vec::with_capacity(styles.len());
+    // The index in `filled` and end column of the last emphasised
+    // span on the current line.
+    let mut last_token: Option<(usize, u32)> = None;
+    for (span, style, emphasis) in styles {
+        if filled.last().is_some_and(|(prev, _)| prev.line != span.line) {
+            last_token = None;
+        }
+
+        if emphasis == Emphasis::Token {
+            if let Some((last_i, last_end)) = last_token {
+                let between = lines
+                    .get(span.line.as_usize())
+                    .and_then(|l| l.get(last_end as usize..span.start_col as usize));
+                if between.is_some_and(|text| text.trim().is_empty()) {
+                    filled.truncate(last_i + 1);
+                    if last_end < span.start_col {
+                        filled.push((
+                            SingleLineSpan {
+                                line: span.line,
+                                start_col: last_end,
+                                end_col: span.start_col,
+                            },
+                            token_gap_style,
+                        ));
+                    }
+                }
+            }
+            filled.push((span, style));
+            last_token = Some((filled.len() - 1, span.end_col));
+        } else {
+            filled.push((span, style));
+        }
+    }
+
+    merge_adjacent(&filled)
+}
+
 pub(crate) fn color_positions(
     side: Side,
     background: BackgroundColor,
     syntax_highlight: bool,
     file_format: &FileFormat,
     mps: &[MatchedPos],
+    theme: Option<&ThemeContext>,
 ) -> Vec<(SingleLineSpan, Style)> {
+    if let Some(ctx) = theme {
+        return themed_color_positions(side, syntax_highlight, ctx, mps);
+    }
+
     let mut styles = vec![];
     for mp in mps {
         let mut style = Style::new();
@@ -450,10 +657,23 @@ pub(crate) fn apply_colors(
     file_format: &FileFormat,
     background: BackgroundColor,
     mps: &[MatchedPos],
+    theme: Option<&ThemeContext>,
+    pad_to: usize,
+    tab_width: usize,
 ) -> Vec<String> {
-    let styles = color_positions(side, background, syntax_highlight, file_format, mps);
+    let styles = color_positions(side, background, syntax_highlight, file_format, mps, theme);
     let lines = split_on_newlines(s).collect::<Vec<_>>();
-    style_lines(&lines, &styles)
+    style_lines(
+        &lines,
+        &styles,
+        |line_num| {
+            theme
+                .filter(|ctx| ctx.novel_lines.contains(&line_num))
+                .map(|ctx| ctx.theme.line_style(side))
+        },
+        pad_to,
+        tab_width,
+    )
 }
 
 fn apply_header_color(
@@ -523,7 +743,10 @@ pub(crate) fn apply_line_number_color(
             // For changed lines, show the line number as red/green
             // and bold. This works well for syntactic diffs, where
             // most content is not bold.
-            style = novel_style(style, side, display_options.background_color).bold();
+            style = match &display_options.theme {
+                Some(theme) => theme.line_number_style(side),
+                None => novel_style(style, side, display_options.background_color).bold(),
+            };
         } else {
             // For unchanged lines, dim the line numbers so it's
             // clearly separate from the content.
@@ -657,6 +880,7 @@ mod tests {
                 Style::new(),
             )],
             Side::Left,
+            None,
         );
         assert_eq!(res, vec!["foo"])
     }
@@ -676,6 +900,7 @@ mod tests {
                 Style::new(),
             )],
             Side::Left,
+            None,
         );
         assert_eq!(res, vec!["foobar"])
     }
@@ -705,6 +930,7 @@ mod tests {
                 ),
             ],
             Side::Left,
+            None,
         );
         assert_eq!(res, vec!["foo", "bar"])
     }
@@ -724,6 +950,7 @@ mod tests {
                 Style::new(),
             )],
             Side::Left,
+            None,
         );
         assert_eq!(res, vec!["foobar", "      "])
     }

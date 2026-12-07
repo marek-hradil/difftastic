@@ -5,16 +5,18 @@
 use std::cell::Cell;
 use std::hash::Hash;
 use std::num::NonZeroU32;
+use std::sync::Mutex;
 use std::{env, fmt};
 
-use line_numbers::{LinePositions, SingleLineSpan};
+use lazy_static::lazy_static;
+use line_numbers::{LineNumber, LinePositions, SingleLineSpan};
 use typed_arena::Arena;
 
 use self::Syntax::*;
 use crate::diff::changes::ChangeKind::*;
 use crate::diff::changes::{ChangeKind, ChangeMap};
 use crate::diff::lcs_diff;
-use crate::hash::DftHashMap;
+use crate::hash::{DftHashMap, DftHashSet};
 use crate::lines::{is_all_whitespace, split_on_newlines};
 use crate::words::split_words_and_numbers;
 
@@ -134,7 +136,74 @@ pub(crate) enum Syntax<'a> {
         position: Vec<SingleLineSpan>,
         content: String,
         kind: AtomKind,
+        /// The tree-sitter highlight capture name for this atom,
+        /// e.g. `function.method`. Only used for display.
+        scope: Option<Scope>,
     },
+}
+
+/// A tree-sitter highlight capture name, such as `keyword.function`.
+pub(crate) type Scope = &'static str;
+
+lazy_static! {
+    static ref SCOPE_NAMES: Mutex<DftHashSet<&'static str>> = Mutex::new(DftHashSet::default());
+}
+
+/// Return a `'static` copy of `name`. Capture names come from a
+/// small, fixed set of highlight queries, so leaking them is bounded.
+pub(crate) fn intern_scope(name: &str) -> Scope {
+    let mut names = SCOPE_NAMES.lock().unwrap();
+    if let Some(existing) = names.get(name) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    names.insert(leaked);
+    leaked
+}
+
+/// The highlight scopes present on each line, as `(start_col,
+/// end_col, scope)` sorted by `start_col`.
+pub(crate) type ScopeMap = DftHashMap<LineNumber, Vec<(u32, u32, Scope)>>;
+
+/// Collect the highlight scope of every atom in `nodes`.
+pub(crate) fn scope_map(nodes: &[&Syntax]) -> ScopeMap {
+    fn collect(nodes: &[&Syntax], map: &mut ScopeMap) {
+        for node in nodes {
+            match node {
+                List { children, .. } => collect(children, map),
+                Atom {
+                    position,
+                    kind,
+                    scope,
+                    ..
+                } => {
+                    let scope = scope.or(match kind {
+                        AtomKind::Comment => Some("comment"),
+                        AtomKind::String(StringKind::StringLiteral) => Some("string"),
+                        AtomKind::Keyword => Some("keyword"),
+                        AtomKind::Type => Some("type"),
+                        _ => None,
+                    });
+                    if let Some(scope) = scope {
+                        for span in position {
+                            map.entry(span.line).or_default().push((
+                                span.start_col,
+                                span.end_col,
+                                scope,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut map = ScopeMap::default();
+    collect(nodes, &mut map);
+    for spans in map.values_mut() {
+        spans.sort_by_key(|(start, _, _)| *start);
+    }
+    map
 }
 
 fn dbg_pos(pos: &[SingleLineSpan]) -> String {
@@ -268,11 +337,22 @@ impl<'a> Syntax<'a> {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn new_atom(
+        arena: &'a Arena<Self>,
+        position: Vec<SingleLineSpan>,
+        content: String,
+        kind: AtomKind,
+    ) -> &'a Self {
+        Self::new_scoped_atom(arena, position, content, kind, None)
+    }
+
+    pub(crate) fn new_scoped_atom(
         arena: &'a Arena<Self>,
         mut position: Vec<SingleLineSpan>,
         mut content: String,
         kind: AtomKind,
+        scope: Option<Scope>,
     ) -> &'a Self {
         // If a parser hasn't cleaned up \r on CRLF files with
         // comments, discard it.
@@ -294,6 +374,7 @@ impl<'a> Syntax<'a> {
             position,
             content,
             kind,
+            scope,
         })
     }
 
